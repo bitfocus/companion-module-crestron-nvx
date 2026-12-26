@@ -8,6 +8,8 @@ Choose **System matrix** mode to scan a subnet and control multiple endpoints fr
 
 For secured endpoints, use **Auto** or **HTTPS login** authentication and enter the device username and password. Leave **Allow self-signed HTTPS certificates** enabled unless the endpoints have trusted certificates installed.
 
+If an endpoint does not accept the login, the module stops trying for that endpoint so it cannot lock the account. Correct the username or password and save the connection settings to try again. The module never sends a login without a password.
+
 System mode checks **Known endpoints** first when that field is populated. This is the best option for Wi-Fi or routed networks. Enter IPs separated by commas, spaces, or new lines.
 
 If **Known endpoints** is empty, system mode scans the configured CIDR subnet on startup when **Discover on startup** is enabled. Use the **Discover endpoints** action after changing the endpoint network or adding devices.
