@@ -87,9 +87,24 @@ interface Cookie {
 
 interface SessionState {
 	cookies: Cookie[]
+	/** Login already running for this endpoint, shared so parallel requests never submit the password twice */
+	login?: Promise<void>
+	/** A login was submitted and no request has succeeded since, so it must not be submitted again */
+	loginUnconfirmed: boolean
+	/** The endpoint answered 401 since the last login */
+	unauthorized: boolean
+	/** Earliest time to try again after a login the endpoint did not answer */
+	loginRetryAt: number
+	/** Set once the endpoint refuses the login; cleared only by reset() */
+	loginError?: string
+	/** Paths the endpoint refuses even straight after a good login */
+	deniedPaths: Set<string>
 	httpAgent: http.Agent
 	httpsAgent: https.Agent
 }
+
+const LOGIN_TIMEOUT_MS = 5000
+const LOGIN_RETRY_MS = 60_000
 
 type Dictionary = Record<string, unknown>
 
@@ -225,6 +240,10 @@ export class NvxProtocolSession {
 
 		const session: SessionState = {
 			cookies: [],
+			loginUnconfirmed: false,
+			unauthorized: false,
+			loginRetryAt: 0,
+			deniedPaths: new Set(),
 			httpAgent: new http.Agent({ keepAlive: true }),
 			httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: !options.allowSelfSigned }),
 		}
@@ -237,30 +256,53 @@ export class NvxProtocolSession {
 		return options.protocol === 'https' ? session.httpsAgent : session.httpAgent
 	}
 
-	private async authenticate(options: RequestOptions): Promise<Cookie[]> {
+	/**
+	 * DM NVX endpoints lock the account or block the client address after a few bad logins, so a login is only
+	 * submitted when the previous one is known to have worked.
+	 */
+	private async authenticate(options: RequestOptions): Promise<void> {
 		const session = this.getSession(options)
-		let cookies = session.cookies
-		const loginPage = await request(this, options, 'GET', '/userlogin.html', undefined, cookies)
-		cookies = loginPage.cookies
+		if (session.login) return session.login
+		if (session.loginError) throw new Error(session.loginError)
+		if (session.loginUnconfirmed) throw this.rejectLogin(session)
+		if (Date.now() < session.loginRetryAt) throw new Error('Login was not answered, waiting before trying again')
+
+		const login = this.submitLogin(options, session).finally(() => {
+			if (session.login === login) delete session.login
+		})
+		session.login = login
+		return login
+	}
+
+	private async submitLogin(options: RequestOptions, session: SessionState): Promise<void> {
+		// Subnet scans use a short timeout, which could abandon a good login half way through
+		const loginOptions = { ...options, timeoutMs: Math.max(options.timeoutMs, LOGIN_TIMEOUT_MS) }
+		const loginPage = await request(this, loginOptions, 'GET', '/userlogin.html')
 
 		const form = `login=${encodeURIComponent(options.username)}&&passwd=${encodeURIComponent(options.password)}`
+		session.loginRetryAt = Date.now() + LOGIN_RETRY_MS
 		const login = await request(
 			this,
-			options,
+			loginOptions,
 			'POST',
 			'/userlogin.html',
 			form,
-			cookies,
+			loginPage.cookies,
 			'application/x-www-form-urlencoded',
 		)
-		cookies = login.cookies
+		const { statusCode } = login.result
+		if (statusCode >= 500) throw new Error(`Login failed with HTTP ${statusCode}`)
+		if (![200, 302].includes(statusCode)) throw this.rejectLogin(session, `HTTP ${statusCode}`)
 
-		if (![200, 302].includes(login.result.statusCode)) {
-			throw new Error(`Login failed with HTTP ${login.result.statusCode}`)
-		}
+		session.loginRetryAt = 0
+		session.loginUnconfirmed = true
+		session.unauthorized = false
+		session.cookies = login.cookies
+	}
 
-		session.cookies = cookies
-		return cookies
+	private rejectLogin(session: SessionState, detail = 'HTTP 401'): Error {
+		session.loginError = `Login not accepted (${detail}). Stopped trying to avoid locking the account. Check the username and password, then save the connection settings to try again`
+		return new Error(session.loginError)
 	}
 
 	private async requestWithAuth(
@@ -270,26 +312,29 @@ export class NvxProtocolSession {
 		body?: string,
 		contentType = 'application/json',
 	): Promise<{ result: CresNextResult; cookies: Cookie[] }> {
+		if (!options.authenticated) return request(this, options, method, path, body, [], contentType)
+
 		const session = this.getSession(options)
-		if (options.authenticated && session.cookies.length === 0) {
-			session.cookies = await this.authenticate(options)
+		if (session.loginError) throw new Error(session.loginError)
+		if (session.login || session.cookies.length === 0) await this.authenticate(options)
+
+		const sentCookies = session.cookies
+		let response = await request(this, options, method, path, body, sentCookies, contentType)
+		if (response.result.statusCode === 401 && !session.deniedPaths.has(path)) {
+			// Another request may have renewed the login while this one was in flight
+			if (session.cookies === sentCookies && !session.loginUnconfirmed) await this.authenticate(options)
+			else if (session.login) await session.login
+			if (session.cookies !== sentCookies) {
+				response = await request(this, options, method, path, body, session.cookies, contentType)
+				if (response.result.statusCode === 401) session.deniedPaths.add(path)
+			}
 		}
 
-		let response = await request(
-			this,
-			options,
-			method,
-			path,
-			body,
-			options.authenticated ? session.cookies : [],
-			contentType,
-		)
-		if (options.authenticated && response.result.statusCode === 401) {
-			session.cookies = await this.authenticate(options)
-			response = await request(this, options, method, path, body, session.cookies, contentType)
+		if (response.result.statusCode === 401) session.unauthorized = true
+		if (response.result.statusCode >= 200 && response.result.statusCode < 300) {
+			session.loginUnconfirmed = false
+			session.cookies = response.cookies
 		}
-
-		if (options.authenticated) session.cookies = response.cookies
 		return response
 	}
 
@@ -314,6 +359,12 @@ export class NvxProtocolSession {
 		const discoveredStreamsResult = await this.safeGetWithCookies(options, '/Device/DiscoveredStreams')
 		const xioSubscriptionResult = await this.safeGetWithCookies(options, '/Device/XioSubscription')
 		const streamTransmitResult = await this.safeGetWithCookies(options, '/Device/StreamTransmit')
+
+		if (options.authenticated) {
+			const session = this.getSession(options)
+			if (session.loginUnconfirmed && session.unauthorized) this.rejectLogin(session)
+			if (session.loginError) throw new Error(session.loginError)
+		}
 
 		return parseEndpoint(options, config, {
 			deviceInfo: deviceInfoResult.body,
@@ -455,13 +506,14 @@ function getCandidateOptions(
 	timeoutOverride?: number,
 ): RequestOptions[] {
 	const mode = config.authMode
+	if (mode === 'https-login' && !secrets.password) throw new Error('A password is required for HTTPS login')
 	if (mode === 'https-login') return [makeOptions(host, 'https', true, config, secrets, timeoutOverride)]
 	if (mode === 'http-no-auth') return [makeOptions(host, 'http', false, config, secrets, timeoutOverride)]
 	if (!secrets.password) {
+		// Never submit a login without a password: on a subnet scan that locks the account on every endpoint
 		return [
 			makeOptions(host, 'http', false, config, secrets, timeoutOverride),
 			makeOptions(host, 'https', false, config, secrets, timeoutOverride),
-			makeOptions(host, 'https', true, config, secrets, timeoutOverride),
 		]
 	}
 	return [
